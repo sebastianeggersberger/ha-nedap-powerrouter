@@ -8,7 +8,10 @@ fully supported without data mixing.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -17,12 +20,26 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EntityCategory
+from homeassistant.const import MAJOR_VERSION, MINOR_VERSION, EntityCategory
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.start import async_at_started
 
-from .const import DIAGNOSTIC_SENSORS, DOMAIN, PARAM_MAP
+from .const import (
+    DIAGNOSTIC_SENSORS,
+    DOMAIN,
+    GRID_ENERGY_SENSORS,
+    MODULE_PLATFORM,
+    PARAM_MAP,
+    STALE_AFTER_SECONDS,
+    STATUS_SENSORS,
+)
+from .counter import CounterStore, EnergyCounter
+from .migration import CORRECTED_MINOR_VERSION, async_swap_battery_counters
+from .server import PowerRouterHTTPServer
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -37,74 +54,6 @@ DEVICE_CLASS_MAP: dict[str, SensorDeviceClass] = {
     "frequency": SensorDeviceClass.FREQUENCY,
     "battery": SensorDeviceClass.BATTERY,
 }
-
-# Number of consecutive lower readings required before a drop in a
-# total_increasing counter is accepted as a genuine meter reset.
-RESET_CONFIRMATIONS = 3
-
-
-class TotalIncreasingGuard:
-    """Plausibility filter for total_increasing (energy counter) values.
-
-    The PowerRouter occasionally sends a spurious 0 (e.g. right after an
-    internal restart) for lifetime energy counters. Home Assistant treats
-    any drop of a ``total_increasing`` sensor as a meter reset, which
-    corrupts the long-term statistics for the whole day.
-
-    This guard rejects values that are lower than the last accepted value.
-    Only if the lower reading persists (``RESET_CONFIRMATIONS`` consecutive
-    non-decreasing readings below the old level) it is accepted as a real
-    meter reset (e.g. after a hardware replacement).
-    """
-
-    def __init__(self, name: str) -> None:
-        """Initialise the guard."""
-        self._name = name
-        self._pending_value: float | None = None
-        self._pending_count = 0
-
-    def filter(
-        self, new_value: float, last_value: float | None
-    ) -> float | None:
-        """Return the value to publish, or None to discard the reading."""
-        if last_value is None or new_value >= last_value:
-            # Normal case: counter is monotonically increasing.
-            self._pending_value = None
-            self._pending_count = 0
-            return new_value
-
-        # new_value < last_value → suspected outlier or genuine reset.
-        if (
-            self._pending_value is not None
-            and new_value >= self._pending_value
-        ):
-            self._pending_count += 1
-        else:
-            self._pending_count = 1
-        self._pending_value = new_value
-
-        if self._pending_count >= RESET_CONFIRMATIONS:
-            _LOGGER.warning(
-                "%s: value dropped persistently from %s to %s – "
-                "accepting as genuine meter reset",
-                self._name,
-                last_value,
-                new_value,
-            )
-            self._pending_value = None
-            self._pending_count = 0
-            return new_value
-
-        _LOGGER.warning(
-            "%s: discarding implausible value %s (last accepted: %s, "
-            "confirmation %d/%d)",
-            self._name,
-            new_value,
-            last_value,
-            self._pending_count,
-            RESET_CONFIRMATIONS,
-        )
-        return None
 
 STATE_CLASS_MAP: dict[str, SensorStateClass] = {
     "measurement": SensorStateClass.MEASUREMENT,
@@ -121,6 +70,10 @@ MODULE_NAMES: dict[int, str] = {
     136: "Batterie",
 }
 
+# Home Assistant 2026.8 replaced "via_device" in DeviceInfo by "via_device_id".
+# The old key stops working in 2027.8.
+VIA_DEVICE_ID_SUPPORTED = (MAJOR_VERSION, MINOR_VERSION) >= (2026, 8)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -135,40 +88,74 @@ async def async_setup_entry(
     all sensors for that device at that point.
     """
     entry_data = hass.data[DOMAIN][config_entry.entry_id]
-    server = entry_data["server"]
+    server: PowerRouterHTTPServer = entry_data["server"]
+    counters: CounterStore = entry_data["counters"]
 
     # Track which powerrouter_ids already have sensors
     created_devices: set[str] = set()
 
+    @callback
     def _on_device_discovered(powerrouter_id: str) -> None:
         """Handle discovery of a new PowerRouter."""
         if powerrouter_id in created_devices:
             return
         created_devices.add(powerrouter_id)
 
-        _LOGGER.info(
-            "Creating sensors for PowerRouter %s", powerrouter_id
-        )
-        sensors: list[SensorEntity] = _create_sensors_for_device(
-            server, powerrouter_id
-        )
-        async_add_entities(sensors, update_before_add=False)
+        _LOGGER.info("Creating sensors for PowerRouter %s", powerrouter_id)
 
-    server.register_discovery_callback(_on_device_discovered)
+        # The PowerRouter itself must exist before the modules refer to it
+        hub_info: dict[str, Any] = {
+            "identifiers": {(DOMAIN, powerrouter_id)},
+            "name": f"PowerRouter ({powerrouter_id})",
+            "manufacturer": "Nedap",
+            "model": "PowerRouter",
+        }
+        hub = dr.async_get(hass).async_get_or_create(
+            config_entry_id=config_entry.entry_id, **hub_info
+        )
+        async_add_entities(
+            _create_sensors_for_device(
+                server,
+                counters,
+                powerrouter_id,
+                DeviceInfo(**hub_info),
+                hub.id,
+            )
+        )
 
-    # Also create sensors for any devices already discovered before
-    # the sensor platform was set up (race condition guard).
-    for pr_id in server.known_devices:
-        _on_device_discovered(pr_id)
+    @callback
+    def _start_discovery() -> None:
+        server.register_discovery_callback(_on_device_discovered)
+        # Also create sensors for any devices that were discovered earlier
+        for pr_id in server.known_devices:
+            _on_device_discovered(pr_id)
+
+    async def _correct_history_first(_hass: HomeAssistant) -> None:
+        async_swap_battery_counters(hass, config_entry)
+        # Registry events must be delivered before new entities listen to them
+        await asyncio.sleep(0)
+        _start_discovery()
+
+    if config_entry.minor_version < CORRECTED_MINOR_VERSION:
+        config_entry.async_on_unload(
+            async_at_started(hass, _correct_history_first)
+        )
+    else:
+        _start_discovery()
 
 
 def _create_sensors_for_device(
-    server: Any, powerrouter_id: str
+    server: PowerRouterHTTPServer,
+    counters: CounterStore,
+    powerrouter_id: str,
+    hub_info: DeviceInfo,
+    hub_id: str,
 ) -> list[SensorEntity]:
     """Create all sensors for a single PowerRouter device."""
     sensors: list[SensorEntity] = []
 
     for module_id, params in PARAM_MAP.items():
+        module_info = _module_device_info(powerrouter_id, module_id, hub_id)
         for param_key, (
             unique_suffix,
             name,
@@ -177,46 +164,103 @@ def _create_sensors_for_device(
             state_class_str,
             divisor,
         ) in params.items():
-            sensors.append(
-                PowerRouterSensor(
-                    server=server,
-                    module_id=module_id,
-                    param_key=param_key,
-                    unique_suffix=unique_suffix,
-                    name=name,
-                    unit=unit,
-                    device_class_str=device_class_str,
-                    state_class_str=state_class_str,
-                    divisor=divisor,
-                    powerrouter_id=powerrouter_id,
-                )
-            )
+            common: dict[str, Any] = {
+                "server": server,
+                "device_info": module_info,
+                "module_id": module_id,
+                "param_key": param_key,
+                "unique_suffix": unique_suffix,
+                "name": name,
+                "unit": unit,
+                "device_class_str": device_class_str,
+                "state_class_str": state_class_str,
+                "divisor": divisor,
+                "powerrouter_id": powerrouter_id,
+            }
+            if state_class_str == "total_increasing":
+                sensors.append(PowerRouterEnergySensor(counters, **common))
+            else:
+                sensors.append(PowerRouterSensor(**common))
 
-    # Computed sensors for the Energy Dashboard
-    sensors.append(GridImportSensor(server, powerrouter_id))
-    sensors.append(GridExportSensor(server, powerrouter_id))
+        sensors.append(
+            PowerRouterStatusSensor(
+                server=server,
+                device_info=module_info,
+                module_id=module_id,
+                param_key="status",
+                unique_suffix=f"module_{module_id}_status",
+                name=STATUS_SENSORS[module_id],
+                powerrouter_id=powerrouter_id,
+            )
+        )
+
+    # Sensors for the Energy Dashboard
+    for param_key, unique_suffix, name, icon in GRID_ENERGY_SENSORS:
+        sensors.append(
+            PowerRouterEnergySensor(
+                counters,
+                server=server,
+                device_info=hub_info,
+                module_id=MODULE_PLATFORM,
+                param_key=param_key,
+                unique_suffix=unique_suffix,
+                name=name,
+                unit="kWh",
+                device_class_str="energy",
+                state_class_str="total_increasing",
+                divisor=1000,
+                powerrouter_id=powerrouter_id,
+                icon=icon,
+            )
+        )
 
     return sensors
 
 
+def _module_device_info(
+    powerrouter_id: str, module_id: int, hub_id: str
+) -> DeviceInfo:
+    """Return the device information of a module of a PowerRouter."""
+    via: dict[str, Any]
+    if VIA_DEVICE_ID_SUPPORTED:
+        via = {"via_device_id": hub_id}
+    else:
+        via = {"via_device": (DOMAIN, powerrouter_id)}
+    return DeviceInfo(
+        identifiers={(DOMAIN, f"{powerrouter_id}_{module_id}")},
+        name=f"PowerRouter {MODULE_NAMES[module_id]} ({powerrouter_id})",
+        manufacturer="Nedap",
+        model="PowerRouter",
+        **via,
+    )
+
+
 class PowerRouterSensor(SensorEntity):
-    """A sensor reading one parameter from a specific PowerRouter."""
+    """A sensor reading one parameter from a specific PowerRouter.
+
+    The value is only valid for a short time: without new data (e.g. because
+    the PowerRouter sleeps at night) the sensor becomes unavailable.
+    """
 
     _attr_has_entity_name = True
     _attr_should_poll = False
+    _expires = True
 
     def __init__(
         self,
-        server: Any,
+        *,
+        server: PowerRouterHTTPServer,
+        device_info: DeviceInfo,
         module_id: int,
         param_key: str,
         unique_suffix: str,
         name: str,
-        unit: str | None,
-        device_class_str: str | None,
-        state_class_str: str | None,
-        divisor: float,
         powerrouter_id: str,
+        unit: str | None = None,
+        device_class_str: str | None = None,
+        state_class_str: str | None = None,
+        divisor: float = 1,
+        icon: str | None = None,
     ) -> None:
         """Initialise the sensor."""
         self._server = server
@@ -224,47 +268,36 @@ class PowerRouterSensor(SensorEntity):
         self._param_key = param_key
         self._divisor = divisor
         self._powerrouter_id = powerrouter_id
+        self._last_update: float = 0
 
+        self._attr_device_info = device_info
         self._attr_unique_id = f"nedap_pr_{powerrouter_id}_{unique_suffix}"
         self._attr_name = name
         self._attr_native_unit_of_measurement = unit
-        self._attr_native_value: float | None = None
+        self._attr_icon = icon
 
-        if device_class_str and device_class_str in DEVICE_CLASS_MAP:
+        if device_class_str:
             self._attr_device_class = DEVICE_CLASS_MAP[device_class_str]
-        if state_class_str and state_class_str in STATE_CLASS_MAP:
+        if state_class_str:
             self._attr_state_class = STATE_CLASS_MAP[state_class_str]
         if unique_suffix in DIAGNOSTIC_SENSORS:
             self._attr_entity_category = EntityCategory.DIAGNOSTIC
-
-        # Guard energy counters against spurious drops (e.g. sporadic 0)
-        self._guard: TotalIncreasingGuard | None = None
-        if state_class_str == "total_increasing":
-            self._guard = TotalIncreasingGuard(
-                f"{powerrouter_id}/{unique_suffix}"
-            )
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device information."""
-        module_name = MODULE_NAMES.get(
-            self._module_id, f"Module {self._module_id}"
-        )
-        return DeviceInfo(
-            identifiers={
-                (DOMAIN, f"{self._powerrouter_id}_{self._module_id}")
-            },
-            name=f"PowerRouter {module_name} ({self._powerrouter_id})",
-            manufacturer="Nedap",
-            model="PowerRouter",
-            via_device=(DOMAIN, self._powerrouter_id),
-        )
 
     async def async_added_to_hass(self) -> None:
         """Register per-device callback when added to hass."""
         self._server.register_device_callback(
             self._powerrouter_id, self._handle_data
         )
+        if self._expires:
+            self.async_on_remove(
+                async_track_time_interval(
+                    self.hass, self._check_expired, timedelta(minutes=1)
+                )
+            )
+        # The message that led to the discovery arrived before this callback
+        # was registered. The state is written right after this method.
+        if (data := self._server.last_data(self._powerrouter_id)) is not None:
+            self._process(data)
 
     async def async_will_remove_from_hass(self) -> None:
         """Remove per-device callback when removed from hass."""
@@ -275,140 +308,71 @@ class PowerRouterSensor(SensorEntity):
     @callback
     def _handle_data(self, data: dict[str, Any]) -> None:
         """Handle data from THIS PowerRouter only."""
-        for module in data.get("module_statuses", []):
+        if self._process(data):
+            self.async_write_ha_state()
+
+    @callback
+    def _check_expired(self, _now: datetime) -> None:
+        """Become unavailable if there was no new data for a while."""
+        if (
+            self._attr_available
+            and self._attr_native_value is not None
+            and time.time() - self._last_update > STALE_AFTER_SECONDS
+        ):
+            self._attr_available = False
+            self.async_write_ha_state()
+
+    def _process(self, data: dict[str, Any]) -> bool:
+        """Take over the parameter. Return True if there is a new state."""
+        for module in data["module_statuses"]:
             if module.get("module_id") == self._module_id:
-                raw_value = module.get(self._param_key)
-                if raw_value is not None:
-                    value = round(raw_value / self._divisor, 3)
-                    if self._guard is not None:
-                        filtered = self._guard.filter(
-                            value, self._attr_native_value
-                        )
-                        if filtered is None:
-                            break  # implausible outlier → discard
-                        value = filtered
-                    self._attr_native_value = value
-                    self.async_write_ha_state()
-                break
+                raw = module.get(self._param_key)
+                if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                    return False
+                return self._process_raw(raw)
+        return False
+
+    def _process_raw(self, raw: float) -> bool:
+        """Take over a raw value. Return True if there is a new state."""
+        self._last_update = time.time()
+        self._attr_native_value = self._convert(raw)
+        self._attr_available = True
+        return True
+
+    def _convert(self, raw: float) -> float:
+        """Convert a raw value to the unit of the sensor."""
+        return raw if self._divisor == 1 else round(raw / self._divisor, 3)
 
 
-class GridImportSensor(SensorEntity):
-    """Computed sensor: Grid import energy (Netzbezug).
+class PowerRouterStatusSensor(PowerRouterSensor):
+    """The raw status code of a module."""
 
-    For the HA Energy Dashboard "Grid consumption".
-    Uses platform_energy_consumed (module 16, param_5).
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+
+class PowerRouterEnergySensor(PowerRouterSensor):
+    """A lifetime energy counter, made continuous by :class:`EnergyCounter`.
+
+    The last reading stays valid while the PowerRouter sleeps.
     """
 
-    _attr_has_entity_name = True
-    _attr_should_poll = False
-    _attr_name = "Netzbezug"
-    _attr_native_unit_of_measurement = "kWh"
-    _attr_device_class = SensorDeviceClass.ENERGY
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
-    _attr_icon = "mdi:transmission-tower-import"
+    _expires = False
 
-    def __init__(self, server: Any, powerrouter_id: str) -> None:
-        """Initialise."""
-        self._server = server
-        self._powerrouter_id = powerrouter_id
-        self._attr_unique_id = f"nedap_pr_{powerrouter_id}_grid_import"
-        self._attr_native_value: float | None = None
-        self._guard = TotalIncreasingGuard(f"{powerrouter_id}/grid_import")
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device info."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self._powerrouter_id)},
-            name=f"PowerRouter ({self._powerrouter_id})",
-            manufacturer="Nedap",
-            model="PowerRouter",
+    def __init__(self, counters: CounterStore, **kwargs: Any) -> None:
+        """Initialise the sensor."""
+        super().__init__(**kwargs)
+        self._counters = counters
+        self._counter: EnergyCounter = counters.get(
+            f"{kwargs['powerrouter_id']}_{kwargs['unique_suffix']}"
         )
+        # Restored after a restart of Home Assistant
+        if self._counter.value is not None:
+            self._attr_native_value = self._convert(self._counter.value)
 
-    async def async_added_to_hass(self) -> None:
-        """Register per-device callback."""
-        self._server.register_device_callback(
-            self._powerrouter_id, self._handle_data
-        )
-
-    async def async_will_remove_from_hass(self) -> None:
-        """Remove per-device callback."""
-        self._server.remove_device_callback(
-            self._powerrouter_id, self._handle_data
-        )
-
-    @callback
-    def _handle_data(self, data: dict[str, Any]) -> None:
-        """Handle data — extract grid import energy."""
-        for module in data.get("module_statuses", []):
-            if module.get("module_id") == 16:
-                raw = module.get("param_5")
-                if raw is not None:
-                    value = self._guard.filter(
-                        round(raw / 1000, 3), self._attr_native_value
-                    )
-                    if value is not None:
-                        self._attr_native_value = value
-                        self.async_write_ha_state()
-                break
-
-
-class GridExportSensor(SensorEntity):
-    """Computed sensor: Grid export energy (Netzeinspeisung).
-
-    For the HA Energy Dashboard "Grid return".
-    Uses platform_energy_produced (module 16, param_4).
-    """
-
-    _attr_has_entity_name = True
-    _attr_should_poll = False
-    _attr_name = "Netzeinspeisung"
-    _attr_native_unit_of_measurement = "kWh"
-    _attr_device_class = SensorDeviceClass.ENERGY
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
-    _attr_icon = "mdi:transmission-tower-export"
-
-    def __init__(self, server: Any, powerrouter_id: str) -> None:
-        """Initialise."""
-        self._server = server
-        self._powerrouter_id = powerrouter_id
-        self._attr_unique_id = f"nedap_pr_{powerrouter_id}_grid_export"
-        self._attr_native_value: float | None = None
-        self._guard = TotalIncreasingGuard(f"{powerrouter_id}/grid_export")
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device info."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self._powerrouter_id)},
-            name=f"PowerRouter ({self._powerrouter_id})",
-            manufacturer="Nedap",
-            model="PowerRouter",
-        )
-
-    async def async_added_to_hass(self) -> None:
-        """Register per-device callback."""
-        self._server.register_device_callback(
-            self._powerrouter_id, self._handle_data
-        )
-
-    async def async_will_remove_from_hass(self) -> None:
-        """Remove per-device callback."""
-        self._server.remove_device_callback(
-            self._powerrouter_id, self._handle_data
-        )
-
-    @callback
-    def _handle_data(self, data: dict[str, Any]) -> None:
-        """Handle data — extract grid export energy."""
-        for module in data.get("module_statuses", []):
-            if module.get("module_id") == 16:
-                raw = module.get("param_4")
-                if raw is not None:
-                    value = self._guard.filter(
-                        round(raw / 1000, 3), self._attr_native_value
-                    )
-                    if value is not None:
-                        self._attr_native_value = value
-                        self.async_write_ha_state()
-                break
+    def _process_raw(self, raw: float) -> bool:
+        """Take over a raw value. Return True if there is a new state."""
+        if not self._counter.update(raw, time.time()):
+            return False
+        self._attr_native_value = self._convert(self._counter.value)
+        self._counters.async_schedule_save()
+        return True

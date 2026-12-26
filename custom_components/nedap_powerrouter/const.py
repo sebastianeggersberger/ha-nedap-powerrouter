@@ -1,5 +1,7 @@
 """Constants for the Nedap PowerRouter integration."""
 
+from datetime import datetime, timezone
+
 DOMAIN = "nedap_powerrouter"
 DEFAULT_PORT = 8099
 
@@ -16,21 +18,31 @@ FORWARD_HOST_HEADER = "logging1.powerrouter.com"
 FORWARD_PATH = "/logs.json"
 FORWARD_TIMEOUT_SECONDS = 10
 
+# Nedap discontinues the cloud as of December 31, 2026. Afterwards nothing is
+# forwarded any more: it would only fail every minute, and the IP address may
+# be handed to somebody else.
+FORWARD_END = datetime(2027, 1, 1, tzinfo=timezone.utc)
+
+
+def forwarding_available() -> bool:
+    """Return True as long as the Nedap cloud is in operation."""
+    return datetime.now(timezone.utc) < FORWARD_END
+
+
 # ──────────────────────────────────────────────────────────────
 # Response sent back to the PowerRouter after each POST.
 #
-# The real logging1.powerrouter.com server replies to every POST
-# with HTTP 201 and a JSON body that carries a "next-log-level"
-# directive. This level controls how the PowerRouter logs; level 2
-# is the normal/full mode the device uses while it considers itself
-# online. If the device never receives this directive (e.g. because
-# the local receiver only returns a bare {"status": "ok"}), it
-# eventually falls back to a reduced mode and stops logging whenever
-# the converter is idle – for example overnight, when there is no PV
-# yield. The device also derives its clock from the HTTP Date header
-# of this response.
+# The real logging1.powerrouter.com server replied to every POST
+# with HTTP 201 and exactly this "next-log-level" directive
+# (recorded in June 2026, also documented by prpd and p-rout). The
+# meaning of the level is not documented, so always send the value
+# the device knows from the real server.
 # ──────────────────────────────────────────────────────────────
 NEXT_LOG_LEVEL = 2
+
+# The PowerRouter sends every 60 seconds. Without new data for this long,
+# measurements become unavailable instead of freezing at the last value.
+STALE_AFTER_SECONDS = 10 * 60
 
 # ──────────────────────────────────────────────────────────────
 # Module IDs as sent by the PowerRouter in the JSON POST body.
@@ -49,18 +61,22 @@ MODULE_BATTERY = 136       # Battery module (if present)
 #              state_class, divisor)
 #
 # Divisor: raw integer values need dividing:
-#   - Voltages: /10 or /100 → V (EM24 grid: /10, others: /100)
+#   - Voltages: AC (platform, DC-AC grid/local, EM24) /10 → V,
+#     DC (solar, battery, DC bus) /100 → V
 #   - Currents: /100 → A
 #   - Power: /1 → W (already in W, can be negative)
 #   - Energy: /1000 → kWh (raw is in Wh)
 #   - Frequency: /100 → Hz
 #   - Temperature: /10 → °C
+#
+# Names and divisors were cross-checked with the pairs of raw data and
+# portal export in https://github.com/trebb/p-rout (directory "re").
 # ──────────────────────────────────────────────────────────────
 
 PARAM_MAP = {
     MODULE_PLATFORM: {
         "param_0": ("platform_frequency", "Platform Frequenz", "Hz", "frequency", "measurement", 100),
-        "param_1": ("platform_grid_voltage", "Platform Netzspannung", "V", "voltage", "measurement", 100),
+        "param_1": ("platform_grid_voltage", "Platform Netzspannung", "V", "voltage", "measurement", 10),
         "param_2": ("platform_temperature", "Platform Temperatur", "°C", "temperature", "measurement", 10),
         "param_3": ("grid_power_total", "Netzleistung Gesamt", "W", "power", "measurement", 1),
         "param_4": ("platform_energy_produced", "Platform Energie Erzeugt", "kWh", "energy", "total_increasing", 1000),
@@ -68,11 +84,11 @@ PARAM_MAP = {
     },
     MODULE_DCAC: {
         "param_0": ("dcac_frequency", "Wechselrichter Frequenz", "Hz", "frequency", "measurement", 100),
-        "param_1": ("dcac_grid_voltage", "Wechselrichter Netzspannung", "V", "voltage", "measurement", 100),
+        "param_1": ("dcac_grid_voltage", "Wechselrichter Netzspannung", "V", "voltage", "measurement", 10),
         "param_2": ("dcac_grid_power", "Wechselrichter Netzleistung", "W", "power", "measurement", 1),
         "param_3": ("dcac_energy_produced", "Wechselrichter Energie Erzeugt", "kWh", "energy", "total_increasing", 1000),
         "param_4": ("dcac_energy_consumed", "Wechselrichter Energie Verbraucht", "kWh", "energy", "total_increasing", 1000),
-        "param_5": ("dcac_local_voltage", "Lokale Spannung", "V", "voltage", "measurement", 100),
+        "param_5": ("dcac_local_voltage", "Lokale Spannung", "V", "voltage", "measurement", 10),
         "param_6": ("dcac_local_power", "Lokale Leistung", "W", "power", "measurement", 1),
         "param_7": ("dcac_local_energy_consumed", "Lokal Verbrauchte Energie", "kWh", "energy", "total_increasing", 1000),
         "param_8": ("dcac_bus_voltage", "DC-Bus Spannung", "V", "voltage", "measurement", 100),
@@ -110,8 +126,8 @@ PARAM_MAP = {
         "param_0": ("battery_voltage", "Batterie Spannung", "V", "voltage", "measurement", 100),
         "param_1": ("battery_current", "Batterie Strom", "A", "current", "measurement", 100),
         "param_2": ("battery_power", "Batterie Leistung", "W", "power", "measurement", 1),
-        "param_3": ("battery_energy_charged", "Batterie Geladen", "kWh", "energy", "total_increasing", 1000),
-        "param_4": ("battery_energy_discharged", "Batterie Entladen", "kWh", "energy", "total_increasing", 1000),
+        "param_3": ("battery_energy_discharged", "Batterie Entladen", "kWh", "energy", "total_increasing", 1000),  # "battery_energy_produced" in the portal; swapped with param_4 up to v1.2.1
+        "param_4": ("battery_energy_charged", "Batterie Geladen", "kWh", "energy", "total_increasing", 1000),  # "battery_energy_consumed" in the portal
         "param_5": ("battery_soc", "Batterie Ladestand", "%", "battery", "measurement", 1),  # Divisor 10→1 per issue #3 / PR #5 (verified on PR50SB-BS: raw 100 = 100 %)
         "param_6": ("battery_soc_max", "Batterie Verfügbare Energie", "Wh", "energy_storage", "measurement", 1),  # Presumably usable energy down to discharge floor in Wh (PR #5); was misinterpreted as "Max SoC". May not be present on all models (e.g. PR50SB-SU/S240)
         "param_7": ("battery_temperature", "Batterie Temperatur", "°C", "temperature", "measurement", 10),
@@ -132,16 +148,25 @@ DIAGNOSTIC_SENSORS: set[str] = {
     "battery_discharge_current",
 }
 
-# ──────────────────────────────────────────────────────────────
-# Computed / virtual sensors for the HA Energy Dashboard.
-# These are calculated from the raw module data.
-# ──────────────────────────────────────────────────────────────
+# Raw status code of each module → diagnostic sensors. The meaning of the
+# codes is not documented.
+STATUS_SENSORS: dict[int, str] = {
+    MODULE_PLATFORM: "Platform Status",
+    MODULE_DCAC: "Wechselrichter Status",
+    MODULE_GRID: "Netz Status",
+    MODULE_SOLAR: "Solar Status",
+    MODULE_BATTERY: "Batterie Status",
+}
 
-# For the Energy Dashboard we need:
-#   - Grid consumption (Netzbezug) → energy, total_increasing, kWh
-#   - Grid return (Netzeinspeisung) → energy, total_increasing, kWh
-#   - Solar production → energy, total_increasing, kWh
+# ──────────────────────────────────────────────────────────────
+# Sensors for the HA Energy Dashboard, attached to the PowerRouter
+# itself. They read the aggregated counters of platform module 16.
+# Values are (param_key, unique_suffix, human_name, icon).
 #
-# The grid power values from module 11 (Carlo Gavazzi EM24) are
-# signed: positive = import from grid, negative = export to grid.
-# The platform module 16 provides aggregated energy counters.
+# Signs of the power values: grid positive = import, negative =
+# export; battery positive = discharging, negative = charging.
+# ──────────────────────────────────────────────────────────────
+GRID_ENERGY_SENSORS = (
+    ("param_5", "grid_import", "Netzbezug", "mdi:transmission-tower-import"),
+    ("param_4", "grid_export", "Netzeinspeisung", "mdi:transmission-tower-export"),
+)

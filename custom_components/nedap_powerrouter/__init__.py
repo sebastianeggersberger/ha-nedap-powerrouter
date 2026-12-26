@@ -11,7 +11,8 @@ unique serial number (powerrouter_id). Sensors are created dynamically
 when each device sends its first POST.
 
 Optionally, received data can be forwarded to the real
-logging1.powerrouter.com server so the Nedap portal stays up to date.
+logging1.powerrouter.com server so the Nedap portal stays up to date, until
+Nedap discontinues it as of December 31, 2026.
 
 Protocol documented at: https://github.com/BenediktSeidl/prpd
 """
@@ -23,6 +24,7 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 
 from .const import (
     CONF_FORWARD_ENABLED,
@@ -32,6 +34,7 @@ from .const import (
     DEFAULT_PORT,
     DOMAIN,
 )
+from .counter import CounterStore
 from .server import PowerRouterHTTPServer
 
 _LOGGER = logging.getLogger(__name__)
@@ -52,12 +55,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         forward_enabled=forward_enabled,
         forward_ip=forward_ip,
     )
-    await server.start()
+    counters = CounterStore(hass)
+    await counters.async_load()
+
+    try:
+        await server.start()
+    except OSError as err:
+        raise ConfigEntryNotReady(f"Cannot listen on port {port}: {err}") from err
 
     # Store data per config entry (not globally) for clean unload
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = {
         "server": server,
+        "counters": counters,
     }
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -67,18 +77,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
-    entry_data = hass.data[DOMAIN].get(entry.entry_id, {})
-    server: PowerRouterHTTPServer | None = entry_data.get("server")
-    if server:
-        await server.stop()
-
     unload_ok = await hass.config_entries.async_unload_platforms(
         entry, PLATFORMS
     )
 
     if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id, None)
+        entry_data = hass.data[DOMAIN].pop(entry.entry_id)
+        await entry_data["server"].stop()
+        await entry_data["counters"].async_save()
         if not hass.data[DOMAIN]:
             hass.data.pop(DOMAIN, None)
 
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Clean up when the config entry is deleted."""
+    await CounterStore(hass).async_remove()

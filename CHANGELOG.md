@@ -2,6 +2,42 @@
 
 All notable changes to the Nedap PowerRouter Home Assistant integration.
 
+## [1.3.0] - 2026-12-26
+
+Release for the time after the shutdown of the Nedap cloud on December 31, 2026. It was tested with recorded data and a simulated PowerRouter, not with a device. If a sensor shows implausible values, please open an issue with the debug log.
+
+### Please note before updating
+
+- **Battery energy was swapped:** "Batterie Geladen" showed the discharged energy and "Batterie Entladen" the charged energy. Both are correct now, and the update also swaps the recorded history and statistics once. There is nothing to do, **unless you had worked around this** by exchanging the two sensors in the Energy Dashboard or in templates: then change that back.
+- **Three AC voltages are 10 times higher:** "Platform Netzspannung", "Wechselrichter Netzspannung" and "Lokale Spannung" showed about 23 V instead of 230 V. Adjust automations or templates that use them.
+- **Measurements become unavailable** if the PowerRouter has not sent anything for 10 minutes. Before, for example, the solar power of the evening stayed in place all night. Energy counters keep their last value.
+- **Home Assistant 2024.12 or later** is required.
+
+### Fixed
+
+- **Energy counters that go back:** Especially the counters behind Netzbezug and Netzeinspeisung can return to an older reading, on some devices after every night. Up to now the lower reading was accepted after three messages, which gave negative energy in the Energy Dashboard. Counters now continue from the last value. Zeros are always ignored, however long they last. This also works across restarts of Home Assistant. Statistics recorded in the past are not changed; they can be corrected under Developer Tools → Statistics.
+- **Deprecated `via_device`:** The warning in Home Assistant 2026.8 and later is gone; without this change the integration would have stopped working correctly in 2027.8 (#10). The PowerRouter device is now created before its modules, so that they are connected from the start.
+- The first message of a PowerRouter after a start is no longer lost.
+- If the port is in use, Home Assistant shows the reason and tries again.
+- Unexpected messages are confirmed instead of causing errors.
+- A failing forward to the Nedap server is logged once instead of every minute.
+
+### Added
+
+- **Status sensors:** The status code of each module as a diagnostic sensor (#9). The codes are passed on unchanged, their meaning is not documented by Nedap.
+- **Reconfigure:** The port and the forwarding can be changed without deleting the integration.
+- Automated tests.
+
+### Changed
+
+- **Forwarding ends with December 31, 2026 (UTC)** by itself, and is no longer offered afterwards.
+- README: operation after the cloud shutdown, entity IDs with serial number, port 80 with Home Assistant OS, FRITZ!Box DNS rebind protection, reverse proxy for all paths, missing options in the English part.
+
+### Correction of the notes for 1.2.1
+
+- The response of the server does not make every PowerRouter send at night. On the test device, breaks at night went on with exactly the response of the Nedap server.
+- The test device did not set its clock from the `Date` header either. Check the clock on the display and set it there.
+
 ## [1.2.1] - 2026-07-02
 
 ### Fixed
