@@ -1,0 +1,2 @@
+# Installs the matching Home Assistant version as well
+pytest-homeassistant-custom-component

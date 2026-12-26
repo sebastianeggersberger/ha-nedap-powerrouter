@@ -15,6 +15,7 @@ from .const import (
     FORWARD_PATH,
     FORWARD_TIMEOUT_SECONDS,
     NEXT_LOG_LEVEL,
+    forwarding_available,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -28,10 +29,10 @@ class PowerRouterHTTPServer:
     by its unique ``powerrouter_id`` in the JSON header.
 
     Every POST is answered exactly like the real logging server (HTTP 201 with
-    a ``next-log-level`` directive, see :meth:`_ack`) so the PowerRouter keeps
-    full logging, stays "connected", and can sync its clock.
+    a ``next-log-level`` directive, see :meth:`_ack`).
 
-    Optionally forwards the raw data to the real Nedap server.
+    Optionally forwards the raw data to the real Nedap server, as long as that
+    is in operation.
     """
 
     def __init__(
@@ -64,10 +65,21 @@ class PowerRouterHTTPServer:
         # Set of known powerrouter_ids
         self._known_devices: set[str] = set()
 
+        # Latest data per powerrouter_id, for sensors that are added later
+        self._last_data: dict[str, dict[str, Any]] = {}
+
+        # Forwards in progress (the event loop keeps only weak references)
+        self._forward_tasks: set[asyncio.Task[None]] = set()
+        self._forward_failed = False
+
     @property
     def known_devices(self) -> set[str]:
         """Return the set of discovered powerrouter_ids."""
         return self._known_devices.copy()
+
+    def last_data(self, powerrouter_id: str) -> dict[str, Any] | None:
+        """Return the latest data of a PowerRouter, if any was received."""
+        return self._last_data.get(powerrouter_id)
 
     # ── General callbacks (all data) ──────────────────────────────
 
@@ -133,16 +145,27 @@ class PowerRouterHTTPServer:
     # ── Server lifecycle ──────────────────────────────────────────
 
     async def start(self) -> None:
-        """Start the HTTP server."""
+        """Start the HTTP server.
+
+        Raises OSError if the port cannot be opened.
+        """
         self._runner = web.AppRunner(self._app)
         await self._runner.setup()
         site = web.TCPSite(self._runner, "0.0.0.0", self._port)
-        await site.start()
+        try:
+            await site.start()
+        except OSError:
+            await self.stop()
+            raise
         _LOGGER.info(
             "PowerRouter HTTP server started on port %s", self._port
         )
 
-        if self._forward_enabled and self._forward_ip:
+        if (
+            self._forward_enabled
+            and self._forward_ip
+            and forwarding_available()
+        ):
             timeout = aiohttp.ClientTimeout(total=FORWARD_TIMEOUT_SECONDS)
             self._session = aiohttp.ClientSession(timeout=timeout)
             _LOGGER.info(
@@ -155,12 +178,15 @@ class PowerRouterHTTPServer:
 
     async def stop(self) -> None:
         """Stop the HTTP server."""
+        if self._runner:
+            await self._runner.cleanup()
+            self._runner = None
+            _LOGGER.info("PowerRouter HTTP server stopped")
+        for task in self._forward_tasks:
+            task.cancel()
         if self._session:
             await self._session.close()
             self._session = None
-        if self._runner:
-            await self._runner.cleanup()
-            _LOGGER.info("PowerRouter HTTP server stopped")
 
     # ── Request handlers ──────────────────────────────────────────
 
@@ -168,12 +194,8 @@ class PowerRouterHTTPServer:
         """Reply exactly like the real logging1.powerrouter.com server.
 
         Returns HTTP 201 with the compact JSON body
-        ``{"next-log-level":2,"status":"ok"}``. The PowerRouter needs the
-        ``next-log-level`` directive to stay in full logging mode; without
-        it the device drops to a reduced mode and stops logging while the
-        converter is idle (e.g. overnight). aiohttp adds the Date header
-        automatically, which the device uses to sync its clock – so keep
-        the Home Assistant host on NTP.
+        ``{"next-log-level":2,"status":"ok"}``; aiohttp adds the Date header
+        automatically. See NEXT_LOG_LEVEL.
         """
         return web.json_response(
             {"next-log-level": NEXT_LOG_LEVEL, "status": "ok"},
@@ -199,29 +221,42 @@ class PowerRouterHTTPServer:
                 _LOGGER.debug(
                     "Forwarded to %s → HTTP %s", url, resp.status
                 )
-        except TimeoutError:
-            _LOGGER.warning("Forward to %s timed out", url)
-        except Exception:
-            _LOGGER.warning("Forward to %s failed", url, exc_info=True)
+                self._forward_failed = False
+        except (TimeoutError, aiohttp.ClientError) as err:
+            # Once per outage, not once per minute
+            level = logging.DEBUG if self._forward_failed else logging.WARNING
+            _LOGGER.log(level, "Forward to %s failed: %r", url, err)
+            self._forward_failed = True
 
     async def _handle_logs(self, request: web.Request) -> web.Response:
         """Handle POST /logs.json from one or more PowerRouters."""
         try:
             raw_body = await request.read()
-            data: dict[str, Any] = json.loads(raw_body)
+            data = json.loads(raw_body)
 
-            # Extract powerrouter_id from header
-            header = data.get("header", {})
-            pr_id: str = header.get("powerrouter_id", "unknown")
+            header = data.get("header") if isinstance(data, dict) else None
+            if not isinstance(header, dict) or not header.get("powerrouter_id"):
+                _LOGGER.warning("Received data without a powerrouter_id")
+                return self._ack()
+            pr_id = str(header["powerrouter_id"])
 
-            _LOGGER.debug(
-                "Received data from PowerRouter %s: %s",
-                pr_id,
-                json.dumps(data, indent=2),
-            )
+            if _LOGGER.isEnabledFor(logging.DEBUG):
+                _LOGGER.debug(
+                    "Received data from PowerRouter %s: %s",
+                    pr_id,
+                    json.dumps(data, indent=2),
+                )
+
+            modules = data.get("module_statuses")
+            data["module_statuses"] = [
+                module
+                for module in (modules if isinstance(modules, list) else [])
+                if isinstance(module, dict)
+            ]
+            self._last_data[pr_id] = data
 
             # Discover new devices
-            if pr_id != "unknown" and pr_id not in self._known_devices:
+            if pr_id not in self._known_devices:
                 self._known_devices.add(pr_id)
                 _LOGGER.info(
                     "New PowerRouter discovered: %s (total: %d)",
@@ -252,8 +287,12 @@ class PowerRouterHTTPServer:
                         )
 
             # Forward to real server (fire-and-forget, non-blocking)
-            if self._forward_enabled and self._session:
-                asyncio.create_task(self._forward_to_real_server(raw_body))
+            if self._session and forwarding_available():
+                task = asyncio.create_task(
+                    self._forward_to_real_server(raw_body)
+                )
+                self._forward_tasks.add(task)
+                task.add_done_callback(self._forward_tasks.discard)
 
             return self._ack()
 
@@ -265,12 +304,12 @@ class PowerRouterHTTPServer:
             return web.Response(status=500, text="Internal error")
 
     async def _handle_catchall(self, request: web.Request) -> web.Response:
-        """Handle all other requests."""
+        """Handle all other requests, e.g. POST /events.json."""
         body = await request.read()
         _LOGGER.debug(
-            "PowerRouter catchall: %s %s (body: %s bytes)",
+            "PowerRouter catchall: %s %s (body: %s)",
             request.method,
             request.path,
-            len(body),
+            body[:1000],
         )
         return self._ack()
